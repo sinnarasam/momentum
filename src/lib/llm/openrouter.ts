@@ -37,6 +37,10 @@ async function callOnce(
       messages,
       response_format: { type: "json_object" },
       temperature: 0.5,
+      // Cap at 1500 to stay within OpenRouter free-tier credit ceiling
+      // (the default max_tokens for some models is 64k, which 402s on free).
+      // 5 reasoning strings × ~120 chars ≈ ~600 tokens — 1500 leaves headroom.
+      max_tokens: 1500,
     }),
   });
 
@@ -50,6 +54,23 @@ async function callOnce(
     throw new LLMError("OpenRouter response missing message.content");
   }
   return content;
+}
+
+/**
+ * Some upstream providers (e.g. Anthropic via Bedrock) still wrap JSON in
+ * a ```json ...``` fence even when response_format: json_object is set.
+ * Try direct parse first, then fall back to fence extraction.
+ */
+function extractJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
+    if (fenced) {
+      return JSON.parse(fenced[1].trim());
+    }
+    throw new SyntaxError(`response is neither JSON nor fenced JSON: ${raw.slice(0, 200)}`);
+  }
 }
 
 /**
@@ -71,7 +92,7 @@ export async function chatJson<T extends z.ZodType>(
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const raw = await callOnce(workingMessages, ac.signal);
-        const parsed = JSON.parse(raw);
+        const parsed = extractJson(raw);
         return schema.parse(parsed);
       } catch (e) {
         lastErr = e;
@@ -87,7 +108,9 @@ export async function chatJson<T extends z.ZodType>(
         }
       }
     }
-    throw new LLMError("Chat JSON failed after retry", lastErr);
+    const cause =
+      lastErr instanceof Error ? lastErr.message : String(lastErr);
+    throw new LLMError(`Chat JSON failed after retry: ${cause}`, lastErr);
   } finally {
     clearTimeout(t);
   }
